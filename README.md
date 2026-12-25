@@ -86,49 +86,7 @@ v1.6.0 **彻底不再重启 SystemUI**，改为运行时原地拉回：
 
 **保留的旧能力**：`tools/restore.sh` 仍是唯一解锁入口（还原 `pref.orig`、清锁定标记、停用并结束 watcher/guard/TorchHold；若原档位已恢复且 `RELOAD_SYSTEMUI=1`，仍会结束一次 SystemUI 让界面按原档位刷新）。`uninstall.sh` 不解锁。`lock` 原子锁（v1.5.2）、guard 守护、锁定标记三处备份与自动补齐继续保留。
 
-v1.5.0–v1.5.3 以下章节保留为历史根因与验证记录；其中“结束 SystemUI → 写 pref → 回读”的重载路径已被 v1.6.0 取代。
-
-## v1.5.0 修复“锁定只维持一小段时间就失效”
-
-定位到三个根因，本次全部修复：
-
-1. **旧版每 boot 最多重启 SystemUI 3 次（`MAX_RELOADS_PER_BOOT=3`）**：SystemUI 自带的 `FlavorOneFlashLightControllerExImpl.resetDelayed` 在手电筒开启约 5 分钟后会把内存记忆档位复位，随后滑块/界面会把默认档 2 写回 `memory_flashlight_level.xml`；旧版拉回 3 次后达到上限就永久停手，表现为“维持一会儿就失效”。
-   → **已删除该上限**，改为“指数退避 + 无限重试”：`MIN_RELOAD_INTERVAL`（默认 5 秒）起步，连续未确认成功时按 `5s→10s→…→MAX_RELOAD_BACKOFF`（默认 60 秒）放慢节奏，**永不停手、永不解除锁定**；恢复成功后计数清零。
-2. **写入竞态**：旧版先写 pref 再杀 SystemUI，运行中的 SystemUI 可能用内存旧值把磁盘上的 4 覆写回 2，导致拉回失败。
-   → 改为：**先结束 SystemUI → 确认进程已退出 → 在无 SystemUI 进程的窗口内写入 pref=4 → 等系统拉起新 SystemUI 读取 → 回读校验**；若校验仍被改写则本轮重来，仍不行则按退避下轮继续。另引入 `pending_reload` 标记，确保“写了 pref 但没确认 SystemUI 读到”不会被误判为成功。
-3. **watcher 生命周期与锁定标记脆弱**：旧版只有单个后台进程，adb/root 会话断开、被 LMK 回收后无人恢复；锁定标记只存一处。
-   → watcher 用 `setsid` 脱离会话、忽略 HUP/TERM/PIPE、`oom_score_adj=-1000` 抗 LMK；新增 **guard 守护进程**每 15 秒确认 watcher 存活并自动重建；锁定标记写三处互为备份：
-   `/data/local/tmp/flashlight_max/locked`、数据目录 `locked`（`/data/adb/flashlight_max_default/locked` 或临时 root 回落目录）、`/data/local/tmp/.flashlight_max_locked`。
-4. **升级/卸载不再解除锁定**：旧版 `uninstall.sh` 会调用 `restore.sh` 还原 pref 并删除锁定标记，覆盖安装或重装会把锁定清掉。→ 现在 `uninstall.sh` 只停止进程、清理工作目录，不还原 pref、保留 `.flashlight_max_locked`；**只有手动执行 `tools/restore.sh` 才会解除锁定并还原原始档位**。
-
-## v1.5.1 安全加固（开机 / 重启关键期不动 SystemUI）
-
-v1.5.0 采用“结束 SystemUI → 写 pref → 回读”的机制。为排除在系统开机、关机、重启等关键阶段结束 SystemUI 可能带来的风险，v1.5.1 新增三道护栏（逻辑都在 `tools/oplus16.sh`，不改变锁定行为本身）：
-
-| 护栏 | 默认 | 行为 |
-|---|---|---|
-| 开机冷却 `BOOT_SETTLE_SECONDS` | 120 秒 | 距本模块本次介入（`seen.boot` 记录，按 `boot_id` 区分）不足 120 秒时，**只写 pref，不结束 SystemUI**；等冷却结束由 watcher 再拉回 |
-| 关机 / 重启检测 | — | `sys.shutdown.requested` / `sys.powerctl` / `sys.poweroff.requested` / `sys.reboot.requested` 任一非空时：停止结束 SystemUI，watcher 与 guard **自行退出**；`sys.boot_completed != 1` 时同样不结束 SystemUI |
-| 强杀配额 `KILL_WINDOW` / `MAX_KILLS_PER_WINDOW` | 600 秒内最多 4 次 | 10 分钟内结束 SystemUI 达到 4 次后暂停强杀，只写 pref 并退避等待配额恢复，**避免异常场景下变成 SystemUI 强杀循环** |
-
-- 被护栏延后时不会清除锁定标记、不会丢失 `pending_reload`，也不会计入失败次数；条件满足后自动继续。
-- 若手机出现异常重启/卡死需要隔离模块：重新提权后执行 `touch /data/adb/modules/flashlight_max_default/disable` 并重启（或 KernelSU 管理器关闭模块），确认后再排查。
-
-## v1.5.2 修复：watcher/guard 无法启动（flock → mkdir 原子锁）
-
-实机排查发现：ColorOS 16 / Android 16（toybox 0.8.12）下 `flock -n 9` 返回 `Bad file descriptor`（rc=1），`exec 9>lock; flock -n 9` 这种 fd 加锁方式在本机不可用，导致 watcher / guard 启动后立即退出（`watch.log` 只有 `flock: flock: Bad file descriptor`，`run.log` 显示 `watcher=无 guard=无`），锁定守护实际没有运行。
-
-v1.5.2 改为不依赖 `flock` 的 **mkdir 原子锁**（`tools/common.sh` 的 `lock_try_acquire` / `lock_release`）：
-
-| 项目 | 说明 |
-|---|---|
-| 互斥方式 | `mkdir "$O16_STATE/watch.lock.d"` 成功者持有锁，锁目录内写持有者 `pid` |
-| 存活判断 | 锁内 pid 存活且 `/proc/<pid>/cmdline` 含对应关键字（`oplus16.sh watch` / `oplus16.sh guard` / `autoroot.sh`）才视为“已在运行” |
-| 陈旧锁回收 | 持有者已死（包括被 `kill -9`、断电）或 pid 被无关进程复用时，自动 `rm -rf` 锁目录后重试一次 |
-| 释放 | 正常退出（disabled / 检测到关机重启请求）由 `EXIT` trap 释放并删 pid 文件；`stop_watch` 杀进程后也会清理锁目录与旧版 `*.lock` 文件 |
-| 迁移 | 自动删除 v1.5.0/v1.5.1 遗留的普通文件 `watch.lock` / `guard.lock` / `apply.lock`；旧锁目录不存在则直接创建 |
-
-`tools/autoroot.sh` 的并发锁同步由 `flock -n 8` 改为 `apply.lock.d` 原子锁，避免同样问题。
+v1.5.3–v1.5.0 以下章节保留为历史根因与验证记录；其中“结束 SystemUI → 写 pref → 回读”的重载路径已被 v1.6.0 取代。
 
 ## v1.5.3 修复：调低亮度后不拉回（只改内存、不写回 pref）
 
@@ -151,6 +109,49 @@ v1.5.3 改为**磁盘 pref + SystemUI 内存档位双监测**：
 - 锁定标记三处备份缺失时自动补齐（`ensure_locked_oplus16`）。
 
 成本：`dumpsys` 一次约 60–140ms，watcher 轮询 `POLL_INTERVAL=3s`（仅已锁定且磁盘 pref=4 时调用），单核占用约 2–5%。
+
+## v1.5.2 修复：watcher/guard 无法启动（flock → mkdir 原子锁）
+
+实机排查发现：ColorOS 16 / Android 16（toybox 0.8.12）下 `flock -n 9` 返回 `Bad file descriptor`（rc=1），`exec 9>lock; flock -n 9` 这种 fd 加锁方式在本机不可用，导致 watcher / guard 启动后立即退出（`watch.log` 只有 `flock: flock: Bad file descriptor`，`run.log` 显示 `watcher=无 guard=无`），锁定守护实际没有运行。
+
+v1.5.2 改为不依赖 `flock` 的 **mkdir 原子锁**（`tools/common.sh` 的 `lock_try_acquire` / `lock_release`）：
+
+| 项目 | 说明 |
+|---|---|
+| 互斥方式 | `mkdir "$O16_STATE/watch.lock.d"` 成功者持有锁，锁目录内写持有者 `pid` |
+| 存活判断 | 锁内 pid 存活且 `/proc/<pid>/cmdline` 含对应关键字（`oplus16.sh watch` / `oplus16.sh guard` / `autoroot.sh`）才视为“已在运行” |
+| 陈旧锁回收 | 持有者已死（包括被 `kill -9`、断电）或 pid 被无关进程复用时，自动 `rm -rf` 锁目录后重试一次 |
+| 释放 | 正常退出（disabled / 检测到关机重启请求）由 `EXIT` trap 释放并删 pid 文件；`stop_watch` 杀进程后也会清理锁目录与旧版 `*.lock` 文件 |
+| 迁移 | 自动删除 v1.5.0/v1.5.1 遗留的普通文件 `watch.lock` / `guard.lock` / `apply.lock`；旧锁目录不存在则直接创建 |
+
+`tools/autoroot.sh` 的并发锁同步由 `flock -n 8` 改为 `apply.lock.d` 原子锁，避免同样问题。
+
+
+## v1.5.1 安全加固（开机 / 重启关键期不动 SystemUI）
+
+v1.5.0 采用“结束 SystemUI → 写 pref → 回读”的机制。为排除在系统开机、关机、重启等关键阶段结束 SystemUI 可能带来的风险，v1.5.1 新增三道护栏（逻辑都在 `tools/oplus16.sh`，不改变锁定行为本身）：
+
+| 护栏 | 默认 | 行为 |
+|---|---|---|
+| 开机冷却 `BOOT_SETTLE_SECONDS` | 120 秒 | 距本模块本次介入（`seen.boot` 记录，按 `boot_id` 区分）不足 120 秒时，**只写 pref，不结束 SystemUI**；等冷却结束由 watcher 再拉回 |
+| 关机 / 重启检测 | — | `sys.shutdown.requested` / `sys.powerctl` / `sys.poweroff.requested` / `sys.reboot.requested` 任一非空时：停止结束 SystemUI，watcher 与 guard **自行退出**；`sys.boot_completed != 1` 时同样不结束 SystemUI |
+| 强杀配额 `KILL_WINDOW` / `MAX_KILLS_PER_WINDOW` | 600 秒内最多 4 次 | 10 分钟内结束 SystemUI 达到 4 次后暂停强杀，只写 pref 并退避等待配额恢复，**避免异常场景下变成 SystemUI 强杀循环** |
+
+- 被护栏延后时不会清除锁定标记、不会丢失 `pending_reload`，也不会计入失败次数；条件满足后自动继续。
+- 若手机出现异常重启/卡死需要隔离模块：重新提权后执行 `touch /data/adb/modules/flashlight_max_default/disable` 并重启（或 KernelSU 管理器关闭模块），确认后再排查。
+
+## v1.5.0 修复“锁定只维持一小段时间就失效”
+
+定位到三个根因，本次全部修复：
+
+1. **旧版每 boot 最多重启 SystemUI 3 次（`MAX_RELOADS_PER_BOOT=3`）**：SystemUI 自带的 `FlavorOneFlashLightControllerExImpl.resetDelayed` 在手电筒开启约 5 分钟后会把内存记忆档位复位，随后滑块/界面会把默认档 2 写回 `memory_flashlight_level.xml`；旧版拉回 3 次后达到上限就永久停手，表现为“维持一会儿就失效”。
+   → **已删除该上限**，改为“指数退避 + 无限重试”：`MIN_RELOAD_INTERVAL`（默认 5 秒）起步，连续未确认成功时按 `5s→10s→…→MAX_RELOAD_BACKOFF`（默认 60 秒）放慢节奏，**永不停手、永不解除锁定**；恢复成功后计数清零。
+2. **写入竞态**：旧版先写 pref 再杀 SystemUI，运行中的 SystemUI 可能用内存旧值把磁盘上的 4 覆写回 2，导致拉回失败。
+   → 改为：**先结束 SystemUI → 确认进程已退出 → 在无 SystemUI 进程的窗口内写入 pref=4 → 等系统拉起新 SystemUI 读取 → 回读校验**；若校验仍被改写则本轮重来，仍不行则按退避下轮继续。另引入 `pending_reload` 标记，确保“写了 pref 但没确认 SystemUI 读到”不会被误判为成功。
+3. **watcher 生命周期与锁定标记脆弱**：旧版只有单个后台进程，adb/root 会话断开、被 LMK 回收后无人恢复；锁定标记只存一处。
+   → watcher 用 `setsid` 脱离会话、忽略 HUP/TERM/PIPE、`oom_score_adj=-1000` 抗 LMK；新增 **guard 守护进程**每 15 秒确认 watcher 存活并自动重建；锁定标记写三处互为备份：
+   `/data/local/tmp/flashlight_max/locked`、数据目录 `locked`（`/data/adb/flashlight_max_default/locked` 或临时 root 回落目录）、`/data/local/tmp/.flashlight_max_locked`。
+4. **升级/卸载不再解除锁定**：旧版 `uninstall.sh` 会调用 `restore.sh` 还原 pref 并删除锁定标记，覆盖安装或重装会把锁定清掉。→ 现在 `uninstall.sh` 只停止进程、清理工作目录，不还原 pref、保留 `.flashlight_max_locked`；**只有手动执行 `tools/restore.sh` 才会解除锁定并还原原始档位**。
 
 ## 适配矩阵
 
