@@ -1,0 +1,16 @@
+# Build artifacts
+.build/
+*.class
+*.tmp
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local signing / env secrets
+*.jks
+*.keystore
+.env

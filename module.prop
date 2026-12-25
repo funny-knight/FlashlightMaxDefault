@@ -1,0 +1,6 @@
+id=flashlight_max_default
+name=ColorOS 手电筒开灯最高亮度
+version=v1.7.1
+versionCode=17001
+author=funny-knight
+description=ColorOS 13-16 手电筒开灯自动切最高档（ColorOS 16 适配 16.0.9.402 / 一加 Ace 6）。打开手电筒时自动切到最高亮度档，之后手动调低不会被拉回，无需手动锁定、不持续锁档、不改写记忆档位、不重启 SystemUI、不自动开关手电。仅调整手电筒开灯亮度，不改动其他设置。
